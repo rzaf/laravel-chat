@@ -6,7 +6,7 @@ services:
     volumes:
       - ./public:/var/www/public:ro
       - ./storage/app/public:/var/www/storage/app/public:ro
-      - ./nginx-default.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./docker/laravel/nginx-default.conf:/etc/nginx/conf.d/default.conf:ro
     depends_on:
       - php
 
@@ -14,8 +14,14 @@ services:
     user: "${UID:-1000}:${GID:-1000}"
     build:
       context: .
+      dockerfile: docker/laravel/Dockerfile
     environment:
       APP_ENV: ${APP_ENV}
+      DB_DATABASE: ${DB_DATABASE}
+      DB_USERNAME: ${DB_USERNAME}
+      DB_PASSWORD: ${DB_PASSWORD}
+      DB_HOST: database
+      DB_PORT: 3306
     working_dir: /var/www
     volumes:
       - ./app:/var/www/app
@@ -33,11 +39,12 @@ services:
       - ./composer.json:/var/www/composer.json
       - ./composer.lock:/var/www/composer.lock
     ports:
-      # - 8000:8000
       - 8080:8080
     depends_on:
-      - database
-      - redis
+      database:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
 
   node:
     user: "${UID:-1000}:${GID:-1000}"
@@ -66,7 +73,6 @@ services:
     ports:
         - "5173:5173"
 
-
   mailpit:
     user: "${UID:-1000}:${GID:-1000}"
     image: axllent/mailpit:v1.30
@@ -88,9 +94,12 @@ services:
       - MYSQL_ROOT_PASSWORD=${DB_PASSWORD}
     volumes:
       - ./.app-data/database:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
 
-
-  # Redis Server
   redis:
     user: "${UID:-1000}:${GID:-1000}"
     image: redis:alpine
@@ -100,27 +109,12 @@ services:
         - ./.app-data/redis:/data
     ports:
         - 6379:6379
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
 
-  # dbgate:
-  #   image: dbgate/dbgate:6.3.0-alpine
-  #   restart: always
-  #   ports:
-  #     - 80:3000
-  #   volumes:
-  #     - ./.app-data/dbgate/:/root/.dbgate
-  #   environment:
-  #     CONNECTIONS: con1
-  #
-  #
-  #     LABEL_con1: Mysql
-  #     SERVER_con1: database
-  #     USER_con1: root
-  #     PASSWORD_con1: ${DB_PASSWORD}
-  #     PORT_con1: 3306
-  #     ENGINE_con1: mysql@dbgate-plugin-mysql
-
-
-  # dbgate Service
   dbgate:
     user: "${UID:-1000}:${GID:-1000}"
     image: dbgate/dbgate:6.3.0-alpine
@@ -132,14 +126,12 @@ services:
     environment:
         CONNECTIONS: con1,con2
 
-
         LABEL_con1: Mysql
         SERVER_con1: database
         USER_con1: ${DB_USERNAME}
         PASSWORD_con1: ${DB_PASSWORD}
         PORT_con1: 3306
         ENGINE_con1: mysql@dbgate-plugin-mysql
-
 
         LABEL_con2: Redis
         SERVER_con2: redis

@@ -9,19 +9,13 @@
     <!-- Prevent Flash of Light Mode -->
     <script>
         (function() {
-            var theme = null;
+            let theme = null;
             try {
-                theme = localStorage.getItem('theme') ?? localStorage.getItem('vueuse-color-scheme');
+                theme = localStorage.getItem('vueuse-color-scheme') ?? localStorage.getItem('theme');
             } catch (e) {}
-
-            var prefersDark =
-                window.matchMedia &&
-                window.matchMedia('(prefers-color-scheme: dark)').matches;
-
-            // Explicit 'dark' wins, explicit 'light' wins, anything else follows the OS
-            var isDark = theme === 'dark' || (theme !== 'light' && prefersDark);
-
-            var root = document.documentElement;
+            const prefersDark = window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? false;
+            const isDark = theme === 'dark' || (theme !== 'light' && prefersDark);
+            const root = document.documentElement;
             root.classList.toggle('dark', isDark);
             root.style.colorScheme = isDark ? 'dark' : 'light';
         })();
