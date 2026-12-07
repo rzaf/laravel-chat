@@ -1,0 +1,88 @@
+name: Deploy (Native)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch, tag, or commit to deploy"
+        required: true
+        default: "master"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: production-deploy-native
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: production-native
+
+    steps:
+      - name: Configure SSH
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SERVER_SSH_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SERVER_KNOWN_HOSTS }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+
+      - name: Deploy native Laravel application
+        env:
+          SERVER_HOST: ${{ secrets.SERVER_HOST }}
+          SERVER_USER: ${{ secrets.SERVER_USER }}
+          SERVER_PORT: ${{ secrets.SERVER_PORT }}
+          DEPLOY_PATH: ${{ vars.NATIVE_DEPLOY_PATH }}
+          DEPLOY_REF: ${{ inputs.ref }}
+          PHP_FPM_SERVICE: ${{ vars.PHP_FPM_SERVICE }}
+        run: |
+          : "${SERVER_HOST:?Set SERVER_HOST in production-native secrets}"
+          : "${SERVER_USER:?Set SERVER_USER in production-native secrets}"
+          : "${SERVER_PORT:=22}"
+          : "${DEPLOY_PATH:?Set NATIVE_DEPLOY_PATH in production-native variables}"
+          : "${PHP_FPM_SERVICE:=php8.3-fpm}"
+
+          ssh -i ~/.ssh/deploy_key -p "$SERVER_PORT" \
+            "$SERVER_USER@$SERVER_HOST" \
+            "DEPLOY_PATH='$DEPLOY_PATH' DEPLOY_REF='$DEPLOY_REF' PHP_FPM_SERVICE='$PHP_FPM_SERVICE' bash -se" <<'REMOTE'
+          set -Eeuo pipefail
+
+          # Ensure NVM / Node / local bin are available in non-interactive SSH shells
+          export NVM_DIR="${NVM_DIR:-$HOME/.nvm}"
+          if [ -s "$NVM_DIR/nvm.sh" ]; then
+            # shellcheck disable=SC1091
+            . "$NVM_DIR/nvm.sh"
+          fi
+          export PATH="/usr/local/bin:/usr/bin:/bin:$HOME/.local/bin:$PATH"
+
+          cd "$DEPLOY_PATH"
+
+          git fetch --all --tags
+          if git show-ref --verify --quiet "refs/remotes/origin/$DEPLOY_REF"; then
+            git checkout -B "$DEPLOY_REF" "origin/$DEPLOY_REF"
+          else
+            git checkout "$DEPLOY_REF"
+          fi
+
+          composer install --no-interaction --prefer-dist --no-dev --optimize-autoloader
+          npm ci --no-audit --no-fund
+          npm run build
+
+          php artisan storage:link --quiet || true
+          php artisan migrate --force
+          php artisan optimize
+          php artisan queue:restart || true
+
+          sudo -n systemctl reload nginx
+          sudo -n systemctl restart "$PHP_FPM_SERVICE"
+          if command -v supervisorctl &>/dev/null; then
+            sudo -n supervisorctl reread || true
+            sudo -n supervisorctl update || true
+            sudo -n supervisorctl restart all || true
+          fi
+          REMOTE

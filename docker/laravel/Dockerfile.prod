@@ -1,0 +1,54 @@
+# syntax=docker/dockerfile:1
+
+FROM php:8.3-fpm-bookworm AS php-base
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    unzip \
+    zip \
+    libzip-dev \
+    libonig-dev \
+    libxml2-dev \
+    libmagickwand-dev \
+    ffmpeg \
+    && docker-php-ext-install -j"$(nproc)" \
+    bcmath \
+    dom \
+    mbstring \
+    pcntl \
+    pdo_mysql \
+    zip \
+    && pecl install imagick \
+    && docker-php-ext-enable imagick \
+    && apt-get clean \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=composer:2 /usr/bin/composer /usr/bin/composer
+WORKDIR /var/www
+
+FROM php-base AS app-build
+COPY . .
+RUN mkdir -p storage/framework/cache storage/framework/sessions storage/framework/views storage/logs bootstrap/cache \
+    && composer install --no-dev --no-interaction --prefer-dist --no-progress --optimize-autoloader \
+    && chown -R www-data:www-data storage bootstrap/cache
+
+FROM node:24-alpine AS frontend-build
+WORKDIR /var/www
+COPY package*.json ./
+RUN npm ci
+COPY . .
+RUN npm run build
+
+FROM php-base AS production
+WORKDIR /var/www
+ENV APP_ENV=production \
+    APP_DEBUG=false
+
+COPY --from=app-build --chown=www-data:www-data /var/www /var/www
+COPY --from=frontend-build --chown=www-data:www-data /var/www/public/build /var/www/public/build
+
+RUN mkdir -p storage/framework/cache storage/framework/sessions storage/framework/views storage/logs bootstrap/cache \
+    && if [ ! -e public/storage ] && [ ! -L public/storage ]; then ln -s ../storage/app/public public/storage; fi \
+    && chown -R www-data:www-data storage bootstrap/cache
+
+EXPOSE 9000
+CMD ["php-fpm", "-F"]
