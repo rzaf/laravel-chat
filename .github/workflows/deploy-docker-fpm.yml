@@ -1,0 +1,284 @@
+name: Deploy (Docker, host TLS)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch, tag, or commit to deploy"
+        required: true
+        default: "master"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: production-deploy-docker-fpm
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: production-docker-fpm
+
+    steps:
+      - name: Configure SSH
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SERVER_SSH_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SERVER_KNOWN_HOSTS }}
+        run: |
+          set -Eeuo pipefail
+
+          install -m 700 -d ~/.ssh
+
+          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+
+      - name: Deploy Docker PHP-FPM application
+        env:
+          SERVER_HOST: ${{ secrets.SERVER_HOST }}
+          SERVER_USER: ${{ secrets.SERVER_USER }}
+          SERVER_PORT: ${{ secrets.SERVER_PORT }}
+
+          DEPLOY_PATH: ${{ vars.DOCKER_DEPLOY_PATH }}
+          DEPLOY_REF: ${{ inputs.ref }}
+          COMPOSE_FILE: ${{ vars.DOCKER_COMPOSE_FILE }}
+        run: |
+          set -Eeuo pipefail
+
+          : "${SERVER_HOST:?Set SERVER_HOST}"
+          : "${SERVER_USER:?Set SERVER_USER}"
+          : "${DEPLOY_PATH:?Set DOCKER_DEPLOY_PATH}"
+          : "${DEPLOY_REF:?Deployment ref is required}"
+
+          SERVER_PORT="${SERVER_PORT:-22}"
+          COMPOSE_FILE="${COMPOSE_FILE:-docker-compose.fpm.prod.yml}"
+
+          # Safely quote values passed to the remote shell.
+          quote_shell() {
+            printf -v quoted '%q' "$1"
+            printf '%s' "$quoted"
+          }
+
+          REMOTE_COMMAND="DEPLOY_PATH=$(quote_shell "$DEPLOY_PATH")"
+          REMOTE_COMMAND+=" DEPLOY_REF=$(quote_shell "$DEPLOY_REF")"
+          REMOTE_COMMAND+=" COMPOSE_FILE=$(quote_shell "$COMPOSE_FILE")"
+          REMOTE_COMMAND+=" bash -se"
+
+          ssh -i ~/.ssh/deploy_key \
+            -o BatchMode=yes \
+            -o IdentitiesOnly=yes \
+            -p "$SERVER_PORT" \
+            "$SERVER_USER@$SERVER_HOST" \
+            "$REMOTE_COMMAND" <<'REMOTE'
+
+          set -Eeuo pipefail
+
+          # --------------------------------------------------
+          # 1. Validate deployment environment
+          # --------------------------------------------------
+
+          cd "$DEPLOY_PATH"
+
+          DEPLOY_PATH="$(pwd -P)"
+
+          # Host Nginx serves static files from <deploy path>/public.
+          HOST_NGINX_PUBLIC_PATH="$(realpath -m "$DEPLOY_PATH/public")"
+
+          echo "Deployment path: $DEPLOY_PATH"
+          echo "Nginx public path: $HOST_NGINX_PUBLIC_PATH"
+          echo "Compose file: $COMPOSE_FILE"
+          echo "Deployment ref: $DEPLOY_REF"
+
+          test -f "$COMPOSE_FILE" || {
+            echo "ERROR: Compose file not found."
+            exit 1
+          }
+
+          test -f .env || {
+            echo "ERROR: .env does not exist. Complete initial server setup first."
+            exit 1
+          }
+
+          test -d "$HOST_NGINX_PUBLIC_PATH" || {
+            echo "ERROR: Host Nginx public directory does not exist."
+            exit 1
+          }
+
+          test -f "$HOST_NGINX_PUBLIC_PATH/index.php" || {
+            echo "ERROR: Laravel public/index.php not found."
+            exit 1
+          }
+
+          # --------------------------------------------------
+          # 2. Update application source
+          # --------------------------------------------------
+
+          git fetch --all --tags --prune
+
+          if git show-ref --verify --quiet "refs/remotes/origin/$DEPLOY_REF"; then
+            git checkout -B "$DEPLOY_REF" "origin/$DEPLOY_REF"
+          else
+            git checkout --detach "$DEPLOY_REF"
+          fi
+
+          # --------------------------------------------------
+          # 3. Build and start Docker services
+          # --------------------------------------------------
+
+          docker compose -f "$COMPOSE_FILE" config --quiet
+
+          docker compose -f "$COMPOSE_FILE" up \
+            -d \
+            --build \
+            --remove-orphans
+
+          PHP_CONTAINER="$(docker compose -f "$COMPOSE_FILE" ps -q php)"
+
+          if [ -z "$PHP_CONTAINER" ]; then
+            echo "ERROR: PHP container was not found."
+            docker compose -f "$COMPOSE_FILE" ps
+            exit 1
+          fi
+
+          # --------------------------------------------------
+          # 4. Wait for PHP-FPM healthcheck
+          # --------------------------------------------------
+
+          echo "Waiting for PHP-FPM..."
+
+          HEALTH_STATUS=""
+
+          for attempt in $(seq 1 90); do
+            HEALTH_STATUS="$(
+              docker inspect \
+                --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' \
+                "$PHP_CONTAINER"
+            )"
+
+            if [ "$HEALTH_STATUS" = "healthy" ]; then
+              break
+            fi
+
+            if [ "$HEALTH_STATUS" = "unhealthy" ] ||
+               [ "$HEALTH_STATUS" = "exited" ] ||
+               [ "$HEALTH_STATUS" = "dead" ]; then
+
+              echo "ERROR: PHP container state: $HEALTH_STATUS"
+
+              docker compose -f "$COMPOSE_FILE" logs --tail=150 php
+              exit 1
+            fi
+
+            sleep 2
+          done
+
+          if [ "$HEALTH_STATUS" != "healthy" ]; then
+            echo "ERROR: PHP container did not become healthy."
+
+            docker compose -f "$COMPOSE_FILE" logs --tail=150 php
+            exit 1
+          fi
+
+          # --------------------------------------------------
+          # 5. Laravel maintenance
+          # --------------------------------------------------
+
+          docker compose -f "$COMPOSE_FILE" exec \
+            -u www-data -T php \
+            php artisan migrate --force
+
+          docker compose -f "$COMPOSE_FILE" exec \
+            -u www-data -T php \
+            php artisan optimize
+
+          docker compose -f "$COMPOSE_FILE" exec \
+            -u www-data -T php \
+            php artisan queue:restart || true
+
+          # --------------------------------------------------
+          # 6. Publish Vite assets to host Nginx
+          # --------------------------------------------------
+
+          echo "Publishing Vite assets..."
+
+          STAGING_DIR="$(
+            mktemp -d "$HOST_NGINX_PUBLIC_PATH/.build-staging.XXXXXX"
+          )"
+
+          BACKUP_DIR="$HOST_NGINX_PUBLIC_PATH/.build-backup-$$"
+
+          cleanup() {
+            if [ -n "${STAGING_DIR:-}" ] &&
+               [ -d "$STAGING_DIR" ]; then
+              rm -rf "$STAGING_DIR"
+            fi
+          }
+
+          trap cleanup EXIT
+
+          # Copy from the PHP container without relying on its generated name.
+          docker cp \
+            "$PHP_CONTAINER:/var/www/public/build/." \
+            "$STAGING_DIR/"
+
+          # Verify the generated Vite build.
+          test -s "$STAGING_DIR/manifest.json" || {
+            echo "ERROR: Vite manifest.json is missing."
+            exit 1
+          }
+
+          test -d "$STAGING_DIR/assets" || {
+            echo "ERROR: Vite assets directory is missing."
+            exit 1
+          }
+
+          if ! find "$STAGING_DIR/assets" \
+            -maxdepth 1 -type f -print -quit | grep -q .; then
+
+            echo "ERROR: Vite assets directory is empty."
+            exit 1
+          fi
+
+          # Ensure Nginx can read the published files.
+          chmod -R a+rX "$STAGING_DIR"
+
+          # Preserve the previous build until the new one is ready.
+          if [ -e "$HOST_NGINX_PUBLIC_PATH/build" ]; then
+            rm -rf "$BACKUP_DIR"
+
+            mv \
+              "$HOST_NGINX_PUBLIC_PATH/build" \
+              "$BACKUP_DIR"
+          fi
+
+          if mv "$STAGING_DIR" "$HOST_NGINX_PUBLIC_PATH/build"; then
+            STAGING_DIR=""
+            rm -rf "$BACKUP_DIR"
+          else
+            echo "ERROR: Publishing failed. Restoring previous build."
+
+            if [ -e "$BACKUP_DIR" ]; then
+              mv \
+                "$BACKUP_DIR" \
+                "$HOST_NGINX_PUBLIC_PATH/build"
+            fi
+
+            exit 1
+          fi
+
+          test -s "$HOST_NGINX_PUBLIC_PATH/build/manifest.json"
+
+          echo "Vite assets published successfully."
+
+          # --------------------------------------------------
+          # 7. Deployment status
+          # --------------------------------------------------
+
+          docker compose -f "$COMPOSE_FILE" ps
+
+          echo "Deployment completed successfully."
+
+          REMOTE
