@@ -10,6 +10,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libxml2-dev \
     libmagickwand-dev \
     ffmpeg \
+    supervisor \
     && docker-php-ext-install -j"$(nproc)" \
     bcmath \
     dom \
@@ -45,10 +46,11 @@ ENV APP_ENV=production \
 
 COPY --from=app-build --chown=www-data:www-data /var/www /var/www
 COPY --from=frontend-build --chown=www-data:www-data /var/www/public/build /var/www/public/build
+COPY docker/laravel/supervisord.conf /etc/supervisor/supervisord.conf
 
-RUN mkdir -p storage/framework/cache storage/framework/sessions storage/framework/views storage/logs bootstrap/cache \
+RUN mkdir -p storage/framework/cache storage/framework/sessions storage/framework/views storage/logs bootstrap/cache /var/log/supervisor \
     && if [ ! -e public/storage ] && [ ! -L public/storage ]; then ln -s ../storage/app/public public/storage; fi \
     && chown -R www-data:www-data storage bootstrap/cache
 
 EXPOSE 9000
-CMD ["php-fpm", "-F"]
+CMD ["supervisord", "-c", "/etc/supervisor/supervisord.conf"]
