@@ -3,6 +3,7 @@
 namespace Database\Seeders;
 
 use App\Models\Chat;
+use App\Models\ChatUserSetting;
 use App\Models\Message;
 use App\Models\User;
 use App\Models\UserContacts;

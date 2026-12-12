@@ -2,73 +2,63 @@
 
 namespace Database\Seeders;
 
-use App\Models\Chat;
 use App\Models\User;
 use App\Models\UserContacts;
 use Illuminate\Database\Seeder;
 
 class UserContactSeeder extends Seeder
 {
-    public const minContacts = 2;
-    public const maxContacts = 6;
+    public const MIN_CONTACTS = 3;
+    public const MAX_CONTACTS = 8;
 
     public function run(): void
     {
-        $userIds = User::pluck('id');
-        $contacts = [];
+        $userIds = User::query()->pluck('id')->all();
+        $testUserId = User::query()->where('email', 'test@gmail.com')->value('id');
+        $rows = [];
+        $seenPairs = [];
+        $now = now()->utc();
 
         foreach ($userIds as $ownerId) {
-            $cnt = rand(self::minContacts, self::maxContacts);
-            foreach (fake()->randomElements($userIds->all(), $cnt) as $userId) {
-                if ($ownerId === $userId) {
+            $count = $ownerId === $testUserId
+                ? 12
+                : rand(self::MIN_CONTACTS, self::MAX_CONTACTS);
+
+            $candidates = fake()->randomElements($userIds, min($count + 2, count($userIds)));
+
+            $added = 0;
+            foreach ($candidates as $targetId) {
+                if ($ownerId === $targetId) {
                     continue;
                 }
 
-                $contacts[] = [
-                    'name' => '',
+                $pairKey = "{$ownerId}-{$targetId}";
+                if (isset($seenPairs[$pairKey])) {
+                    continue;
+                }
+
+                $seenPairs[$pairKey] = true;
+                $rows[] = [
+                    'name' => fake()->boolean(45) ? fake()->firstName() : null,
                     'owner' => $ownerId,
-                    'user_id' => $userId,
-                    'created_at' => now()->utc(),
-                    'updated_at' => now()->utc(),
+                    'user_id' => $targetId,
+                    'created_at' => $now,
+                    'updated_at' => $now,
                 ];
 
-                // FIX: Check if a direct chat already exists strictly between these 2 users
-                $chat = Chat::query()
-                    ->where('type', 'direct')
-                    ->whereHas('members', fn ($q) => $q->where('users.id', $ownerId))
-                    ->whereHas('members', fn ($q) => $q->where('users.id', $userId))
-                    ->has('members', '=', 2) // Must only have 2 members total
-                    ->first();
-
-                if (!$chat) {
-                    $chat = Chat::create([
-                        'creator' => $ownerId,
-                        'type' => 'direct',
-                        'is_private' => true,
-                        'is_readonly' => false,
-                        'name' => null,
-                        'slug' => null,
-                    ]);
-
-                    $chat->members()->sync([
-                        $ownerId => ['role' => 'owner'],
-                        $userId => ['role' => 'normal'],
-                    ]);
+                $added++;
+                if ($added >= $count) {
+                    break;
                 }
             }
         }
 
-        $uniqueContacts = [];
-        $uniqueKeys = [];
-        foreach ($contacts as $contact) {
-            $key = $contact['user_id'] . '-' . $contact['owner'];
-
-            if (!in_array($key, $uniqueKeys)) {
-                $uniqueContacts[] = $contact;
-                $uniqueKeys[] = $key;
-            }
+        if (! empty($rows)) {
+            UserContacts::query()->upsert(
+                $rows,
+                ['owner', 'user_id'],
+                ['name', 'updated_at']
+            );
         }
-
-        UserContacts::insert($uniqueContacts);
     }
 }
